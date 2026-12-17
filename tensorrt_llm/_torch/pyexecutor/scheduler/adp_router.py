@@ -319,6 +319,9 @@ class ADPRouter(ABC):
                 strict_affinity_max_wait_iters=(
                     attention_dp_config.kv_cache_routing_strict_affinity_max_wait_iters
                 ),
+                affinity_rebalance_slack=(
+                    attention_dp_config.kv_cache_routing_affinity_rebalance_slack
+                ),
             )
 
         if (
@@ -1193,6 +1196,11 @@ class ConversationAwareADPRouter(ADPRouter):
     instead of overflowing to a rank without its prefix, for at most
     ``strict_affinity_max_wait_iters`` iterations (0: no limit).
 
+    With ``affinity_rebalance_slack`` a returning conversation whose rank already
+    holds at least ``ceil(fair share) + affinity_rebalance_slack`` requests is
+    rebound to the least-loaded rank, so the busiest rank, which every
+    attention-DP step waits for, stays near the fair share.
+
     With ``least_prefill`` placement, or while long-prefill demotion is on
     (``TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS``), every routed request gets
     ``py_uncached_prefill_tokens`` once placed: a conversation's prompt grows by
@@ -1232,9 +1240,12 @@ class ConversationAwareADPRouter(ADPRouter):
         home_wait_rounds: Optional[int] = None,
         strict_affinity: bool = False,
         strict_affinity_max_wait_iters: int = 0,
+        affinity_rebalance_slack: Optional[int] = None,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._strict_affinity = strict_affinity
+        # Rebind a returning conversation whose rank holds >= ceil(fair share) + this many requests; None: never.
+        self._affinity_rebalance_slack = affinity_rebalance_slack
         self._strict_affinity_max_wait_iters = strict_affinity_max_wait_iters
         self._conv_to_rank: "OrderedDict[str, int]" = OrderedDict()
         # Home-wait admission (see pop_requests); None: overflow at once.
@@ -1614,6 +1625,13 @@ class ConversationAwareADPRouter(ADPRouter):
             multiplier=self._fair_share_multiplier,
             hard_cap=max_num_active_requests,
         )
+        # A returning conversation is moved off a rank holding at least this many requests.
+        rebalance_limit = None
+        if self._affinity_rebalance_slack is not None:
+            rebalance_limit = (
+                -(-(sum(all_ranks_num_active_requests) + len(remaining_unscheduled)) // tp_size)
+                + self._affinity_rebalance_slack
+            )
 
         for req_item in remaining_unscheduled:
             conv_id = self._conversation_id(req_item)
@@ -1624,6 +1642,21 @@ class ConversationAwareADPRouter(ADPRouter):
 
             if conv_id is not None and conv_id in self._conv_to_rank:
                 target_rank = self._conv_to_rank[conv_id]
+                if (
+                    rebalance_limit is not None
+                    and all_ranks_num_active_requests[target_rank] >= rebalance_limit
+                ):
+                    lightest = min(
+                        (r for r in range(tp_size) if r not in avoid),
+                        key=lambda r: (all_ranks_num_active_requests[r], r),
+                        default=target_rank,
+                    )
+                    if (
+                        all_ranks_num_active_requests[lightest]
+                        < all_ranks_num_active_requests[target_rank]
+                    ):
+                        target_rank = lightest
+                        self._record_target_rank(conv_id, target_rank)
                 # Sticky: return the conversation to its target rank while that
                 # rank is under the HARD cap (max_num_active_requests), NOT the
                 # soft fair-share `expected`. Stickiness wins over balance so a

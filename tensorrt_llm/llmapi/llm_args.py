@@ -2704,6 +2704,21 @@ class AttentionDpConfig(StrictBaseModel):
         "another rank; 0 waits without limit. Only used when "
         "kv_cache_routing_strict_conversation_affinity is True.",
         status="prototype")
+    kv_cache_routing_affinity_rebalance_slack: Optional[NonNegativeInt] = Field(
+        default=None,
+        description=
+        "Conversation-affinity routing: when a returning conversation's rank "
+        "already holds at least ceil(fair share) + this many active requests "
+        "(the fair share counts the requests being routed; requests placed "
+        "earlier in the same batch count on their ranks), the conversation is "
+        "rebound to the least-loaded rank and its later turns follow it there. "
+        "Under attention DP every step waits for the busiest rank, so this "
+        "trades a full KV transfer for the moved turn against a lower maximum "
+        "per-rank load. None keeps a conversation on its rank until the rank "
+        "reaches max_num_active_requests. Requires "
+        "kv_cache_routing_conversation_affinity=True; not combinable with "
+        "kv_cache_routing_strict_conversation_affinity.",
+        status="prototype")
 
     @model_validator(mode='after')
     def validate_attention_dp_config(self) -> 'AttentionDpConfig':
@@ -2739,6 +2754,16 @@ class AttentionDpConfig(StrictBaseModel):
                 "attention_dp_config.kv_cache_routing_home_wait_rounds and "
                 "kv_cache_routing_strict_conversation_affinity cannot be combined"
             )
+        if self.kv_cache_routing_affinity_rebalance_slack is not None:
+            if not self.kv_cache_routing_conversation_affinity:
+                raise ValueError(
+                    "attention_dp_config.kv_cache_routing_affinity_rebalance_slack "
+                    "requires kv_cache_routing_conversation_affinity=True")
+            if self.kv_cache_routing_strict_conversation_affinity:
+                raise ValueError(
+                    "attention_dp_config.kv_cache_routing_affinity_rebalance_slack "
+                    "and kv_cache_routing_strict_conversation_affinity cannot be "
+                    "combined")
         return self
 
 

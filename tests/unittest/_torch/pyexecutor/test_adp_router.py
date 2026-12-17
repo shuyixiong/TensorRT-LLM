@@ -2578,3 +2578,69 @@ class TestDefaultADPRouterKVBalance:
         queue = _gen_queue([8000, 300, 400])
         chosen, placement = router.pop_requests(queue, _states([20000, 21000], [8, 7]), 1, 8)
         assert _ids(chosen) == [0] and placement == {}
+
+
+class TestConversationAffinityRebalance:
+    """affinity_rebalance_slack moves a returning conversation off a rank holding
+    ceil(fair share) + slack or more requests, and keeps it on the new rank."""
+
+    @staticmethod
+    def _route(router, active, items, cap=1000):
+        states = [
+            RankState(rank=r, num_active_requests=n, num_active_tokens=n * 10)
+            for r, n in enumerate(active)
+        ]
+        assign, _ = router.route_requests(states, items, max_num_active_requests=cap)
+        return {it.id: rank for rank, lst in assign.items() for it in lst}
+
+    @staticmethod
+    def _pin(router, conv_id, rank):
+        router._record_target_rank(conv_id, rank)
+
+    def test_moves_turn_off_overloaded_rank(self):
+        router = ConversationAwareADPRouter(dist=_mock_dist(tp_size=4), affinity_rebalance_slack=2)
+        self._pin(router, "A", 0)
+        # Fair share ceil((8 + 2 + 2 + 1 + 1) / 4) = 4; rank 0 holds 8 >= 4 + 2.
+        pos = self._route(router, [8, 2, 2, 1], [_make_conv_request_item(1, "A")])
+        assert pos == {1: 3}
+        assert router._conv_to_rank["A"] == 3
+        # The next turn follows the conversation to its new rank.
+        pos = self._route(router, [8, 2, 2, 2], [_make_conv_request_item(2, "A")])
+        assert pos == {2: 3}
+
+    def test_keeps_turn_below_limit(self):
+        router = ConversationAwareADPRouter(dist=_mock_dist(tp_size=4), affinity_rebalance_slack=2)
+        self._pin(router, "A", 0)
+        # Fair share ceil((4 + 2 + 2 + 1 + 1) / 4) = 3; rank 0 holds 4 < 3 + 2.
+        pos = self._route(router, [4, 2, 2, 1], [_make_conv_request_item(1, "A")])
+        assert pos == {1: 0}
+
+    def test_counts_turns_placed_earlier_in_batch(self):
+        router = ConversationAwareADPRouter(dist=_mock_dist(tp_size=2), affinity_rebalance_slack=0)
+        for conv in ("A", "B", "C"):
+            self._pin(router, conv, 0)
+        items = [_make_conv_request_item(i, conv) for i, conv in enumerate(("A", "B", "C"))]
+        # Fair share ceil((1 + 1 + 3) / 2) = 3: A and B return to rank 0, which then holds 3, so C moves.
+        pos = self._route(router, [1, 1], items)
+        assert pos == {0: 0, 1: 0, 2: 1}
+
+    def test_disabled_by_default(self):
+        router = ConversationAwareADPRouter(dist=_mock_dist(tp_size=4))
+        self._pin(router, "A", 0)
+        pos = self._route(router, [20, 0, 0, 0], [_make_conv_request_item(1, "A")])
+        assert pos == {1: 0}
+
+    def test_config_requires_conversation_affinity(self):
+        with pytest.raises(ValueError, match="requires kv_cache_routing_conversation_affinity"):
+            AttentionDpConfig(kv_cache_routing_affinity_rebalance_slack=3)
+        with pytest.raises(ValueError, match="cannot be combined"):
+            AttentionDpConfig(
+                kv_cache_routing_conversation_affinity=True,
+                kv_cache_routing_strict_conversation_affinity=True,
+                kv_cache_routing_affinity_rebalance_slack=3,
+            )
+        config = AttentionDpConfig(
+            kv_cache_routing_conversation_affinity=True,
+            kv_cache_routing_affinity_rebalance_slack=3,
+        )
+        assert config.kv_cache_routing_affinity_rebalance_slack == 3
