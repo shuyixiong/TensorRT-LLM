@@ -46,7 +46,7 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, RequestError,
-                    WorkerCommIpcAddrs)
+                    WorkerCommIpcAddrs, maybe_disable_worker_gc)
 from .worker_process_monitor import capture_worker_process_identity
 
 __all__ = [
@@ -635,14 +635,7 @@ def worker_main(
             logger.error("Failed to deliver error message to proxy")
         return
 
-    # Optionally disable GC (default: not disabled)
-    if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
-        gc.disable()
-        # With automatic GC off, dynamo's post-compile gc.collect(1) walks every
-        # object allocated since the previous compile (seconds per recompile).
-        if "TORCH_DYNAMO_RUN_GC_AFTER_COMPILE" not in os.environ:
-            import torch._dynamo.config
-            torch._dynamo.config.run_gc_after_compile = False
+    maybe_disable_worker_gc()
 
     with worker:
         try:

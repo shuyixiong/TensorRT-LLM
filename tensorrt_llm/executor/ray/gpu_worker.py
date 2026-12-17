@@ -42,6 +42,7 @@ from ..postproc_worker import PostprocWorkerConfig
 from ..request import GenerationRequest
 from ..result import GenerationResult
 from ..rpc_worker_mixin import RpcWorkerMixin
+from ..utils import maybe_disable_worker_gc
 
 if TYPE_CHECKING:
     from tensorrt_llm.logger import Logger
@@ -314,6 +315,8 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
         if self.global_rank == 0 and self.postproc_config.enabled:
             self.init_postproc_workers()
         self.start_rpc_server()
+        if maybe_disable_worker_gc():
+            logger.info("Python GC disabled (TRTLLM_WORKER_DISABLE_GC=1)")
 
     def setup_engine(self):
         if torch.distributed.is_initialized(

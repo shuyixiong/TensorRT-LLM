@@ -16,6 +16,7 @@
 import asyncio
 import concurrent.futures
 import ctypes
+import gc
 import os
 import re
 import sys
@@ -34,6 +35,28 @@ from ..llmapi.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                   RemoteMpiCommSessionClient)
 from ..llmapi.utils import logger_debug
 from ..logger import logger
+
+
+def maybe_disable_worker_gc() -> bool:
+    """Turn Python's cyclic garbage collector off in an executor worker process.
+
+    Controlled by ``TRTLLM_WORKER_DISABLE_GC=1`` (default: the collector stays on). Every executor
+    worker reads it once it is initialized, whichever orchestrator started it (MPI or Ray). With
+    long-context requests the tracked heap is large, and a collection on one attention-DP rank stalls
+    every rank at the next host collective.
+
+    Returns:
+        True if the collector was turned off.
+    """
+    if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") != "1":
+        return False
+    gc.disable()
+    # With automatic GC off, dynamo's post-compile gc.collect(1) walks every
+    # object allocated since the previous compile (seconds per recompile).
+    if "TORCH_DYNAMO_RUN_GC_AFTER_COMPILE" not in os.environ:
+        import torch._dynamo.config
+        torch._dynamo.config.run_gc_after_compile = False
+    return True
 
 
 class LlmLauncherEnvs(StrEnum):
